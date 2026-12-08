@@ -9,6 +9,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .edge_cases import detect_edge_cases
 from .generator import generate_tests
+from .git_integration import append_coverage_history, get_file_churn
 from .models import ProjectReport
 from .reporter import build_project_report, save_reports
 from .runner import run_tests
@@ -16,7 +17,6 @@ from .scanner import discover_python_files, scan_project
 
 
 def _snapshot_python_files(root: Path) -> Dict[str, Tuple[int, int]]:
-    """Return ``{file_path: (mtime_ns, size)}`` for all source and test files under *root*."""
     sources, tests = discover_python_files(root)
     snap: Dict[str, Tuple[int, int]] = {}
     for p in sources + tests:
@@ -51,8 +51,9 @@ def run_cycle(
     test_output_dir: Optional[Path] = None,
     formats: Iterable[str] = ("json", "markdown", "html"),
     include_private: bool = False,
+    workers: int = 1,
 ) -> ProjectReport:
-    """Execute one full scan -> edge-case -> (optional generate) -> test -> report cycle."""
+    """Execute one full scan -> edge-case -> (optional generate) -> test -> history -> report cycle."""
     modules, test_files = scan_project(project_root, include_private=include_private)
     detect_edge_cases(modules)
 
@@ -64,7 +65,6 @@ def run_cycle(
             framework=framework,
             only_untested=True,
         )
-        # Re-scan to include newly created/updated test files
         modules, test_files = scan_project(project_root, include_private=include_private)
         detect_edge_cases(modules)
 
@@ -72,7 +72,9 @@ def run_cycle(
         project_root,
         modules=modules,
         framework=framework,
+        workers=workers,
     )
+    churn = get_file_churn(project_root)
     report = build_project_report(
         project_root,
         modules,
@@ -80,7 +82,9 @@ def run_cycle(
         file_coverages=file_covs,
         overall_coverage=overall,
         test_run=test_run,
+        churn_by_file=churn,
     )
+    report.history = append_coverage_history(project_root, report)
     save_reports(report, report_dir, formats=formats)
     return report
 
@@ -95,15 +99,13 @@ def watch_project(
     interval_s: float = 1.0,
     formats: Iterable[str] = ("json", "markdown", "html"),
     include_private: bool = False,
+    workers: int = 1,
     run_on_start: bool = True,
     max_cycles: Optional[int] = None,
     stop_event: Optional[threading.Event] = None,
     on_update: Optional[Callable[[ProjectReport, List[str]], None]] = None,
 ) -> List[ProjectReport]:
-    """Continuously watch *project_root* and update coverage reports when code changes.
-
-    Runs completely offline using standard-library polling.
-    """
+    """Continuously watch *project_root* and update coverage reports when code changes."""
     root = Path(project_root).resolve()
     resolved_report_dir = Path(report_dir).resolve() if report_dir else (root / ".testpilot")
     resolved_test_dir = Path(test_output_dir).resolve() if test_output_dir else (root / "tests")
@@ -121,12 +123,12 @@ def watch_project(
             test_output_dir=resolved_test_dir,
             formats=formats,
             include_private=include_private,
+            workers=workers,
         )
         reports.append(report)
         if on_update:
             on_update(report, [])
         if auto_generate:
-            # Include only newly generated test files in baseline; preserve any concurrent source edits
             post_snapshot = _snapshot_python_files(root)
             for path, meta in post_snapshot.items():
                 if path not in pre_snapshot:
@@ -148,7 +150,6 @@ def watch_project(
             new_snapshot = _snapshot_python_files(root)
             changed = _diff_snapshots(snapshot, new_snapshot)
             if changed:
-                # Brief debounce to let multi-file saves settle
                 time.sleep(min(0.2, interval_s * 0.25))
                 new_snapshot = _snapshot_python_files(root)
                 changed = _diff_snapshots(snapshot, new_snapshot)
@@ -161,6 +162,7 @@ def watch_project(
                     test_output_dir=resolved_test_dir,
                     formats=formats,
                     include_private=include_private,
+                    workers=workers,
                 )
                 reports.append(report)
                 snapshot = _snapshot_python_files(root)

@@ -1,4 +1,4 @@
-"""Subprocess entry point for running tests with offline coverage tracking."""
+"""Subprocess entry point for running tests with multi-metric coverage & memory tracking."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -14,7 +15,7 @@ from .coverage_engine import CoverageTracker
 
 
 class _StructuredTestResult(unittest.TextTestResult):
-    """Captures per-test outcomes and timings alongside standard output."""
+    """Captures per-test outcomes, timings, and peak memory."""
 
     def __init__(self, stream: Any, descriptions: bool, verbosity: int) -> None:
         super().__init__(stream, descriptions, verbosity)
@@ -87,6 +88,7 @@ def _run_unittest(
     pattern: str,
     target_files: List[str],
     test_files: List[str],
+    decision_specs: Dict[str, Any],
 ) -> Dict[str, Any]:
     stream = io.StringIO()
     loader = unittest.TestLoader()
@@ -101,14 +103,19 @@ def _run_unittest(
             "errors": 0,
             "skipped": 0,
             "duration_s": 0.0,
+            "peak_memory_kb": 0.0,
             "success": True,
             "stdout": "No test files found.",
             "stderr": "",
             "cases": [],
             "executed_lines": {},
+            "transitions": {},
+            "paths": {},
+            "decision_vectors": {},
         }
 
-    with CoverageTracker(target_files) as tracker:
+    tracemalloc.start()
+    with CoverageTracker(target_files, decision_specs=decision_specs) as tracker:
         if test_files:
             suite = unittest.TestSuite()
             for tf in test_files:
@@ -139,6 +146,9 @@ def _run_unittest(
         )
         result: _StructuredTestResult = runner.run(suite)  # type: ignore[assignment]
 
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
     duration = round(time.perf_counter() - start, 4)
     total = result.testsRun
     failed = len(result.failures)
@@ -154,11 +164,15 @@ def _run_unittest(
         "errors": errors,
         "skipped": skipped,
         "duration_s": duration,
+        "peak_memory_kb": round(peak_bytes / 1024.0, 2),
         "success": result.wasSuccessful(),
         "stdout": stream.getvalue(),
         "stderr": "",
         "cases": result.case_records,
         "executed_lines": {k: sorted(v) for k, v in tracker.executed_lines.items()},
+        "transitions": tracker.transitions,
+        "paths": tracker.paths,
+        "decision_vectors": tracker.decision_vectors,
     }
 
 
@@ -167,6 +181,7 @@ def _run_pytest(
     test_dir: Path,
     target_files: List[str],
     test_files: List[str],
+    decision_specs: Dict[str, Any],
 ) -> Dict[str, Any]:
     try:
         import pytest  # type: ignore[import-not-found]
@@ -179,11 +194,15 @@ def _run_pytest(
             "errors": 1,
             "skipped": 0,
             "duration_s": 0.0,
+            "peak_memory_kb": 0.0,
             "success": False,
             "stdout": "",
             "stderr": f"pytest is not installed ({exc}). Use framework='unittest' for zero-dependency offline execution.",
             "cases": [],
             "executed_lines": {},
+            "transitions": {},
+            "paths": {},
+            "decision_vectors": {},
         }
 
     args = [str(f) for f in test_files] if test_files else [str(test_dir if test_dir.exists() else project_root)]
@@ -193,7 +212,8 @@ def _run_pytest(
     old_out, old_err = sys.stdout, sys.stderr
     start = time.perf_counter()
     exit_code = 1
-    with CoverageTracker(target_files) as tracker:
+    tracemalloc.start()
+    with CoverageTracker(target_files, decision_specs=decision_specs) as tracker:
         try:
             sys.stdout = buf_out
             sys.stderr = buf_out
@@ -201,6 +221,9 @@ def _run_pytest(
         finally:
             sys.stdout = old_out
             sys.stderr = old_err
+
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
 
     duration = round(time.perf_counter() - start, 4)
     return {
@@ -211,11 +234,15 @@ def _run_pytest(
         "errors": 0,
         "skipped": 0,
         "duration_s": duration,
+        "peak_memory_kb": round(peak_bytes / 1024.0, 2),
         "success": exit_code in (0, 5),
         "stdout": buf_out.getvalue(),
         "stderr": "",
         "cases": [],
         "executed_lines": {k: sorted(v) for k, v in tracker.executed_lines.items()},
+        "transitions": tracker.transitions,
+        "paths": tracker.paths,
+        "decision_vectors": tracker.decision_vectors,
     }
 
 
@@ -234,17 +261,17 @@ def main(argv: List[str] | None = None) -> int:
     pattern = cfg.get("pattern", "test*.py")
     target_files = cfg.get("target_files", [])
     test_files = cfg.get("test_files", [])
+    decision_specs = cfg.get("decision_specs", {})
 
-    # Ensure project_root and project_root/src are importable
     src_dir = project_root / "src"
     for candidate in (str(project_root), str(src_dir)):
         if Path(candidate).exists() and candidate not in sys.path:
             sys.path.insert(0, candidate)
 
     if framework == "pytest":
-        payload = _run_pytest(project_root, test_dir, target_files, test_files)
+        payload = _run_pytest(project_root, test_dir, target_files, test_files, decision_specs)
     else:
-        payload = _run_unittest(project_root, test_dir, pattern, target_files, test_files)
+        payload = _run_unittest(project_root, test_dir, pattern, target_files, test_files, decision_specs)
 
     out_path.write_text(json.dumps(payload), encoding="utf-8")
     return 0
