@@ -38,7 +38,7 @@ class TestReporterWatcherAndCLI(unittest.TestCase):
             self.assertIn("# TestPilot Coverage & Test Report", md_text)
 
             html_text = written["html"].read_text(encoding="utf-8")
-            self.assertIn("TestPilot Coverage", html_text)
+            self.assertIn("TestPilot Interactive Offline Dashboard", html_text)
             # Verify offline self-contained HTML (no external CDNs)
             self.assertNotIn("https://", html_text)
             self.assertNotIn("http://", html_text)

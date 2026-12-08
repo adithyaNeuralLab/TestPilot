@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "testpilot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Intelligent Automated Test Generator — offline Python AST scanner, edge-case detector, unit-test generator, test runner, and continuous coverage watcher."
 readme = "README.md"
 license = {text = "MIT"}

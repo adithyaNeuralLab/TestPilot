@@ -1,14 +1,23 @@
-"""Offline AST-based edge-case detector and optional safe runtime prober."""
+"""Offline AST, symbolic, security, recursion, and plugin edge-case detector."""
 
 from __future__ import annotations
 
 import ast
 import importlib
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .models import EdgeCase, FunctionInfo, ModuleInfo, ParameterInfo
+from .plugins import DEFAULT_REGISTRY
+from .symbolic import generate_symbolic_cases, partition_input_domains
+
+
+def _clean_ann(ann: Optional[str]) -> str:
+    if not ann:
+        return ""
+    return re.sub(r"\b(?:typing_extensions|typing|te|t)\.", "", ann).strip()
 
 
 def default_value_for_param(param: ParameterInfo) -> str:
@@ -16,12 +25,12 @@ def default_value_for_param(param: ParameterInfo) -> str:
     if param.has_default and param.default is not None:
         return param.default
 
-    ann = (param.annotation or "").replace("typing.", "").strip()
+    ann = _clean_ann(param.annotation)
     ann_lower = ann.lower()
     inferred = [t.lower() for t in param.inferred_types]
     name_lower = param.name.lower()
 
-    if ann_lower in {"int", "int | none"}:
+    if ann_lower in {"int", "int | none", "supportsindex"}:
         return "1"
     if ann_lower in {"float", "float | none"}:
         return "1.0"
@@ -38,7 +47,7 @@ def default_value_for_param(param: ParameterInfo) -> str:
     if ann_lower.startswith(("list", "sequence", "iterable", "collection")):
         if "str" in ann_lower:
             return "['a', 'b']"
-        return "[1, 2]"
+        return "['a', 'b']" if "iterable" in ann_lower else "[1, 2]"
     if ann_lower.startswith(("dict", "mapping")):
         return "{'key': 'value'}"
     if ann_lower.startswith("set"):
@@ -55,7 +64,6 @@ def default_value_for_param(param: ParameterInfo) -> str:
         first = [p.strip() for p in ann.split("|") if p.strip() != "None"][0]
         return default_value_for_param(ParameterInfo(name=param.name, annotation=first))
 
-    # Fallback to AST-inferred types
     if "bool" in inferred:
         return "True"
     if "float" in inferred:
@@ -64,9 +72,7 @@ def default_value_for_param(param: ParameterInfo) -> str:
         return "1"
     if "str" in inferred:
         return "'sample'"
-    if "list[int]" in inferred:
-        return "[1, 2]"
-    if "list" in inferred:
+    if "list[int]" in inferred or "list" in inferred:
         return "[1, 2]"
     if "dict" in inferred:
         return "{'key': 'value'}"
@@ -75,18 +81,17 @@ def default_value_for_param(param: ParameterInfo) -> str:
     if "path" in inferred:
         return "Path('.')"
 
-    # Name-based heuristics
-    if any(tok in name_lower for tok in ("count", "num", "size", "limit", "index", "idx", "age", "year", "port")) or name_lower in {"n", "k", "i", "j", "x", "y", "a", "b"}:
+    if any(tok in name_lower for tok in ("count", "num", "size", "limit", "index", "idx", "age", "year", "port", "width", "height", "depth", "length", "step", "offset", "start", "stop")) or name_lower in {"n", "k", "i", "j", "x", "y", "a", "b"}:
         return "1"
     if any(tok in name_lower for tok in ("rate", "ratio", "price", "score", "weight", "amount", "discount")):
         return "1.0"
     if any(tok in name_lower for tok in ("is_", "has_", "allow", "enable", "flag", "strict")):
         return "True"
-    if any(tok in name_lower for tok in ("items", "values", "nums", "elements", "records", "rows", "lines", "list")):
-        return "[1, 2]"
+    if any(tok in name_lower for tok in ("items", "values", "nums", "elements", "records", "rows", "lines", "list", "iterable", "seq")):
+        return "['a', 'b']" if "iterable" in name_lower else "[1, 2]"
     if any(tok in name_lower for tok in ("mapping", "config", "params", "headers", "data", "payload", "dict")):
         return "{'key': 'value'}"
-    if any(tok in name_lower for tok in ("text", "name", "msg", "message", "query", "pattern", "prefix", "suffix", "word", "s")):
+    if any(tok in name_lower for tok in ("text", "name", "msg", "message", "query", "pattern", "prefix", "suffix", "word", "s", "value", "val")):
         return "'sample'"
 
     return "None"
@@ -142,11 +147,9 @@ def _is_numeric_param(param: ParameterInfo) -> bool:
 
 def _is_str_param(param: ParameterInfo) -> bool:
     ann = (param.annotation or "").lower()
-    if "str" in ann:
+    if "str" in ann or "str" in param.inferred_types:
         return True
-    if "str" in param.inferred_types:
-        return True
-    if param.default is not None and (param.default.startswith(("'", '"'))):
+    if param.default is not None and param.default.startswith(("'", '"')):
         return True
     return False
 
@@ -177,7 +180,6 @@ def _match_guard_to_edge_value(
     test_node: ast.AST,
     param_names: Set[str],
 ) -> Optional[Tuple[str, str, str]]:
-    """Infer ``(param_name, expr_str, rationale)`` that makes *test_node* evaluate True."""
     if isinstance(test_node, ast.Compare) and len(test_node.ops) == 1 and len(test_node.comparators) == 1:
         left, op, right = test_node.left, test_node.ops[0], test_node.comparators[0]
         if isinstance(left, ast.Name) and left.id in param_names:
@@ -216,8 +218,10 @@ def detect_edge_cases_for_function(
     fn: FunctionInfo,
     *,
     ast_cache: Optional[Dict[str, ast.Module]] = None,
+    include_symbolic: bool = True,
+    include_security: bool = True,
 ) -> List[EdgeCase]:
-    """Statically detect edge cases for *fn* using AST pattern and type analysis."""
+    """Detect heuristic, symbolic, security, recursion, and plugin edge cases for *fn*."""
     cache = ast_cache if ast_cache is not None else {}
     func_node = _find_function_ast(fn.file_path, fn.qualname, cache)
     params_by_name: Dict[str, ParameterInfo] = {
@@ -229,6 +233,12 @@ def detect_edge_cases_for_function(
     detected: List[EdgeCase] = []
     seen: Set[Tuple[str, Optional[str], Tuple[Tuple[str, str], ...]]] = set()
 
+    def push_case(ec: EdgeCase) -> None:
+        sig = (ec.category, ec.param_name, tuple(sorted(ec.sample_args.items())))
+        if sig not in seen:
+            seen.add(sig)
+            detected.append(ec)
+
     def add_case(
         category: str,
         description: str,
@@ -238,15 +248,12 @@ def detect_edge_cases_for_function(
         expected_exception: Optional[str] = None,
         rationale: str = "",
         line_number: Optional[int] = None,
+        source: str = "heuristic",
     ) -> None:
         args = dict(base_args)
         if param_name is not None and override_val is not None and param_name in args:
             args[param_name] = override_val
-        sig = (category, param_name, tuple(sorted(args.items())))
-        if sig in seen:
-            return
-        seen.add(sig)
-        detected.append(
+        push_case(
             EdgeCase(
                 category=category,
                 description=description,
@@ -255,10 +262,16 @@ def detect_edge_cases_for_function(
                 expected_exception=expected_exception,
                 rationale=rationale,
                 line_number=line_number,
+                source=source,
             )
         )
 
-    # 1. Parameter type / signature edge cases
+    # 1. Symbolic execution & constraint solving
+    if include_symbolic and func_node is not None:
+        for sc in generate_symbolic_cases(fn, func_node, base_args):
+            push_case(sc)
+
+    # 2. Parameter signature edge cases
     for p in fn.parameters:
         if p.kind in {"vararg", "kwarg"}:
             continue
@@ -313,6 +326,28 @@ def detect_edge_cases_for_function(
                 rationale="Non-ASCII input verifies encoding and string handling",
                 line_number=fn.start_line,
             )
+            if include_security:
+                pname_low = p.name.lower()
+                if any(k in pname_low for k in ("path", "file", "dir", "name", "url")):
+                    add_case(
+                        "security_path_traversal",
+                        f"Path traversal payload for '{p.name}'",
+                        p.name,
+                        "'../../etc/passwd'",
+                        rationale="Security test for directory traversal sanitization",
+                        line_number=fn.start_line,
+                        source="security",
+                    )
+                if any(k in pname_low for k in ("query", "sql", "cmd", "command", "expr", "input")):
+                    add_case(
+                        "security_injection",
+                        f"Injection payload for '{p.name}'",
+                        p.name,
+                        "\"'; DROP TABLE users; --\"",
+                        rationale="Security test for injection resistance",
+                        line_number=fn.start_line,
+                        source="security",
+                    )
         coll = _is_collection_param(p)
         if coll:
             empty_lit = {"list": "[]", "dict": "{}", "set": "set()", "tuple": "()"}[coll]
@@ -333,6 +368,16 @@ def detect_edge_cases_for_function(
                 rationale=f"Single-element {coll} tests loop/pairwise boundary logic",
                 line_number=fn.start_line,
             )
+            if coll == "dict":
+                add_case(
+                    "nested_structure",
+                    f"Deeply nested dict for '{p.name}'",
+                    p.name,
+                    "{'a': {'b': {'c': [1, 2, 3]}}}",
+                    rationale="Tests nested structure traversal",
+                    line_number=fn.start_line,
+                    source="recursion",
+                )
         if (p.annotation or "").lower() == "bool" or "bool" in p.inferred_types:
             add_case(
                 "boolean_false",
@@ -343,131 +388,147 @@ def detect_edge_cases_for_function(
                 line_number=fn.start_line,
             )
 
-    if func_node is None:
-        return detected
-
-    # 2. AST body pattern analysis
-    parent_map: Dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(func_node):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[child] = parent
-
-    for node in ast.walk(func_node):
-        # Division / modulo zero check
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-            denom_names = [
-                n.id for n in ast.walk(node.right) if isinstance(n, ast.Name) and n.id in param_names
-            ]
-            for pname in denom_names:
+    # 3. Recursion / deep nesting edge cases
+    if fn.is_recursive:
+        for p in fn.parameters:
+            if _is_numeric_param(p):
                 add_case(
-                    "zero_division",
-                    f"Zero divisor for '{pname}' in division/modulo",
-                    pname,
+                    "recursion_base_case",
+                    f"Recursive base case (0) for '{p.name}'",
+                    p.name,
                     "0",
-                    rationale=f"Line {node.lineno} divides by '{pname}'",
-                    line_number=node.lineno,
+                    rationale="Recursive function base termination check",
+                    line_number=fn.start_line,
+                    source="recursion",
                 )
+                add_case(
+                    "recursion_deep",
+                    f"Moderate recursion depth (15) for '{p.name}'",
+                    p.name,
+                    "15",
+                    rationale="Verifies recursive depth without stack overflow",
+                    line_number=fn.start_line,
+                    source="recursion",
+                )
+                break
 
-        # Boundary comparisons
-        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
-            left, op, right = node.left, node.ops[0], node.comparators[0]
-            if isinstance(left, ast.Name) and left.id in param_names:
-                pname = left.id
-                if isinstance(right, ast.Constant):
-                    val = right.value
-                    if isinstance(val, bool):
-                        add_case(
-                            "boolean_branch",
-                            f"Boolean {not val!r} for '{pname}'",
-                            pname,
-                            repr(not val),
-                            rationale=f"Tests opposite of `{pname} == {val!r}` on line {node.lineno}",
-                            line_number=node.lineno,
-                        )
-                    elif isinstance(val, (int, float)):
-                        step = 1 if isinstance(val, int) else 0.5
-                        for label, bval in (
-                            ("below", val - step),
-                            ("exact", val),
-                            ("above", val + step),
-                        ):
+    if func_node is not None:
+        parent_map: Dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(func_node):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                denom_names = [
+                    n.id for n in ast.walk(node.right) if isinstance(n, ast.Name) and n.id in param_names
+                ]
+                for pname in denom_names:
+                    add_case(
+                        "zero_division",
+                        f"Zero divisor for '{pname}' in division/modulo",
+                        pname,
+                        "0",
+                        rationale=f"Line {node.lineno} divides by '{pname}'",
+                        line_number=node.lineno,
+                    )
+            elif isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+                left, op, right = node.left, node.ops[0], node.comparators[0]
+                if isinstance(left, ast.Name) and left.id in param_names:
+                    pname = left.id
+                    if isinstance(right, ast.Constant):
+                        val = right.value
+                        if isinstance(val, bool):
                             add_case(
-                                "boundary",
-                                f"Boundary ({label} {val!r}) for '{pname}'",
+                                "boolean_branch",
+                                f"Boolean {not val!r} for '{pname}'",
                                 pname,
-                                repr(bval),
-                                rationale=f"Comparison `{ast.unparse(node)}` at line {node.lineno}",
+                                repr(not val),
+                                rationale=f"Tests opposite of `{pname} == {val!r}` on line {node.lineno}",
                                 line_number=node.lineno,
                             )
-                    elif isinstance(val, str):
+                        elif isinstance(val, (int, float)):
+                            step = 1 if isinstance(val, int) else 0.5
+                            for label, bval in (("below", val - step), ("exact", val), ("above", val + step)):
+                                add_case(
+                                    "boundary",
+                                    f"Boundary ({label} {val!r}) for '{pname}'",
+                                    pname,
+                                    repr(bval),
+                                    rationale=f"Comparison `{ast.unparse(node)}` at line {node.lineno}",
+                                    line_number=node.lineno,
+                                )
+                        elif isinstance(val, str):
+                            add_case(
+                                "string_match",
+                                f"Exact match {val!r} for '{pname}'",
+                                pname,
+                                repr(val),
+                                rationale=f"Matches branch `{ast.unparse(node)}` at line {node.lineno}",
+                                line_number=node.lineno,
+                            )
+                    elif isinstance(op, (ast.Is, ast.IsNot)) and isinstance(right, ast.Constant) and right.value is None:
                         add_case(
-                            "string_match",
-                            f"Exact match {val!r} for '{pname}'",
+                            "none_input",
+                            f"None check for '{pname}'",
                             pname,
-                            repr(val),
-                            rationale=f"Matches branch `{ast.unparse(node)}` at line {node.lineno}",
+                            "None",
+                            rationale=f"Explicit None check at line {node.lineno}",
                             line_number=node.lineno,
                         )
-                elif isinstance(op, (ast.Is, ast.IsNot)) and isinstance(right, ast.Constant) and right.value is None:
+            elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in param_names:
+                pname = node.value.id
+                if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
                     add_case(
-                        "none_input",
-                        f"None check for '{pname}'",
+                        "empty_collection",
+                        f"Empty sequence for indexed parameter '{pname}'",
                         pname,
-                        "None",
-                        rationale=f"Explicit None check at line {node.lineno}",
+                        "[]",
+                        rationale=f"Line {node.lineno} indexes `{pname}[{node.slice.value}]`",
+                        line_number=node.lineno,
+                    )
+            elif isinstance(node, ast.Raise) and node.exc is not None:
+                exc_name = (
+                    ast.unparse(node.exc.func)
+                    if isinstance(node.exc, ast.Call)
+                    else ast.unparse(node.exc)
+                )
+                cur: Optional[ast.AST] = node
+                matched_guard: Optional[Tuple[str, str, str]] = None
+                while cur in parent_map:
+                    parent = parent_map[cur]
+                    if isinstance(parent, ast.If):
+                        matched_guard = _match_guard_to_edge_value(parent.test, param_names)
+                        if matched_guard:
+                            break
+                    cur = parent
+                if matched_guard:
+                    pname, val_expr, why = matched_guard
+                    if val_expr == "[]" and pname in params_by_name and _is_str_param(params_by_name[pname]):
+                        val_expr = "''"
+                    add_case(
+                        "exception_path",
+                        f"Expect {exc_name} when {pname}={val_expr}",
+                        pname,
+                        val_expr,
+                        expected_exception=exc_name,
+                        rationale=why,
                         line_number=node.lineno,
                     )
 
-        # Subscript indexing on parameter
-        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in param_names:
-            pname = node.value.id
-            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
-                add_case(
-                    "empty_collection",
-                    f"Empty sequence for indexed parameter '{pname}'",
-                    pname,
-                    "[]",
-                    rationale=f"Line {node.lineno} indexes `{pname}[{node.slice.value}]`",
-                    line_number=node.lineno,
-                )
+    # 4. Domain partitions (fill in if few cases detected)
+    if len(detected) < 3:
+        for dc in partition_input_domains(fn):
+            push_case(dc)
 
-        # Explicit raise inside If guard
-        elif isinstance(node, ast.Raise) and node.exc is not None:
-            exc_name = (
-                ast.unparse(node.exc.func)
-                if isinstance(node.exc, ast.Call)
-                else ast.unparse(node.exc)
-            )
-            cur: Optional[ast.AST] = node
-            matched_guard: Optional[Tuple[str, str, str]] = None
-            while cur in parent_map:
-                parent = parent_map[cur]
-                if isinstance(parent, ast.If):
-                    matched_guard = _match_guard_to_edge_value(parent.test, param_names)
-                    if matched_guard:
-                        break
-                cur = parent
-            if matched_guard:
-                pname, val_expr, why = matched_guard
-                # If guard triggers on empty collection and param is str, use ''
-                if val_expr == "[]" and pname in params_by_name and _is_str_param(params_by_name[pname]):
-                    val_expr = "''"
-                add_case(
-                    "exception_path",
-                    f"Expect {exc_name} when {pname}={val_expr}",
-                    pname,
-                    val_expr,
-                    expected_exception=exc_name,
-                    rationale=why,
-                    line_number=node.lineno,
-                )
+    # 5. Registered edge-case plugins
+    for pec in DEFAULT_REGISTRY.run_edge_case_plugins(fn):
+        push_case(pec)
 
     return detected
 
 
-def detect_edge_cases(
-    modules: List[ModuleInfo],
-) -> Dict[str, List[EdgeCase]]:
+def detect_edge_cases(modules: List[ModuleInfo]) -> Dict[str, List[EdgeCase]]:
     """Detect edge cases for every function across *modules*."""
     ast_cache: Dict[str, ast.Module] = {}
     results: Dict[str, List[EdgeCase]] = {}
@@ -483,11 +544,7 @@ def probe_function_edge_cases(
     fn: FunctionInfo,
     project_root: Path | str,
 ) -> List[EdgeCase]:
-    """Safely invoke *fn* in-process with detected edge-case arguments (offline).
-
-    Records unexpected exceptions or confirms expected exception behavior for
-    top-level synchronous functions. Returns the updated list of EdgeCase items.
-    """
+    """Safely invoke *fn* in-process with detected edge-case arguments (offline)."""
     if fn.is_async or fn.is_method or not fn.edge_cases:
         return fn.edge_cases
 
@@ -523,6 +580,10 @@ def probe_function_edge_cases(
                 if case.expected_exception:
                     case.rationale += f" (probed: returned {result!r} instead of raising)"
                 else:
+                    if case.expected_return_expr is None and isinstance(
+                        result, (int, float, str, bool, type(None), list, dict, tuple, set)
+                    ):
+                        case.expected_return_expr = repr(result)
                     case.rationale += f" (probed: returned {result!r})"
             except Exception as exc:
                 exc_type = type(exc).__name__
