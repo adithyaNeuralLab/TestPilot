@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "testpilot"
+version = "0.1.0"
+description = "Intelligent Automated Test Generator — offline Python AST scanner, edge-case detector, unit-test generator, test runner, and continuous coverage watcher."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+    {name = "adithyaNeuralLab", email = "adithyam438@gmail.com"}
+]
+keywords = [
+    "testing",
+    "unit-testing",
+    "test-generator",
+    "coverage",
+    "ast",
+    "edge-cases",
+    "automation",
+    "offline",
+    "developer-tools",
+    "python",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Software Development :: Code Generators",
+]
+dependencies = []
+
+[project.optional-dependencies]
+pytest = ["pytest>=7.0"]
+rich = ["rich>=13.0"]
+
+[project.scripts]
+testpilot = "testpilot.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/adithyaNeuralLab/TestPilot"
+Repository = "https://github.com/adithyaNeuralLab/TestPilot.git"
+Issues = "https://github.com/adithyaNeuralLab/TestPilot/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
