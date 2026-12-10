@@ -1,4 +1,4 @@
-# TestPilot — Intelligent Automated Test Generator (`v0.2.0`)
+# TestPilot — Intelligent Automated Test Generator (`v0.2.1`)
 
 **TestPilot** is a **100% offline, zero-required-dependency** Python testing toolkit that combines AI-free symbolic execution, constraint solving, multi-metric coverage analysis, mutation testing, property-based & fuzz testing, failure intelligence, and continuous watch mode in a single pure-Python package.
 
@@ -41,13 +41,21 @@ Measured completely offline via `sys.settrace` + AST CFG analysis:
 
 ---
 
-## Installation (100% Offline)
+## Installation
+
+### From PyPI
+
+```bash
+pip install testpilot-offline
+```
+
+### 100% Offline From Source
 
 ```bash
 pip install --no-build-isolation --no-deps -e .
 ```
 
-Optional extras (`pytest`, `rich`) are supported if installed, but **all core features require zero third-party packages**.
+Optional extras (`pytest`, `rich`) are supported if installed (`pip install "testpilot-offline[pytest]"`), but **all core features require zero third-party packages** (`import testpilot` / `testpilot` CLI).
 
 ---
 

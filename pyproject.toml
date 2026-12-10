@@ -3,8 +3,8 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "testpilot"
-version = "0.2.0"
+name = "testpilot-offline"
+version = "0.2.1"
 description = "Intelligent Automated Test Generator — offline Python AST scanner, edge-case detector, unit-test generator, test runner, and continuous coverage watcher."
 readme = "README.md"
 license = {text = "MIT"}

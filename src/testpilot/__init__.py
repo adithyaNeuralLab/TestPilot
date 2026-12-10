@@ -90,7 +90,7 @@ from .symbolic import generate_symbolic_cases, infer_return_assertion, partition
 from .watcher import run_cycle, watch_project
 from .web_ui import create_ui_server, serve_ui
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "__version__",
